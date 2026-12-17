@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, writeFile, symlink, rm, realpath, readFile, mkdir, link } from "node:fs/promises";
+import { mkdtemp, writeFile, symlink, rm, realpath, readFile, mkdir, link, rename } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { assertSafeRelativePath, readWorkspaceFile, createWorkspaceFile, replaceWorkspaceFile, restoreWorkspaceBackup, inspectWorkspaceBackup, preflightAssignmentWorkspace, atomicWrite, listWorkspaceBackups } from "./policy.js";
@@ -590,6 +590,30 @@ test("backup inspection rejects redirected backup storage directories", async ()
 });
 
 
+
+test("atomic replacement fails closed when the parent directory is redirected before final validation", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "bridge-atomic-parent-race-"));
+  const outside = await mkdtemp(path.join(os.tmpdir(), "bridge-atomic-parent-outside-"));
+  const parent = path.join(root, "parent");
+  const parked = path.join(root, "parent-original");
+  await mkdir(parent);
+  const target = path.join(parent, "target.txt");
+  await writeFile(target, "original");
+  try {
+    const canonicalTarget = await realpath(target);
+    await assert.rejects(
+      atomicWrite(canonicalTarget, Buffer.from("must not escape"), async () => {
+        await rename(parent, parked);
+        await symlink(outside, parent, process.platform === "win32" ? "junction" : "dir");
+      })
+    );
+    assert.equal(await readFile(path.join(parked, "target.txt"), "utf8"), "original");
+    await assert.rejects(readFile(path.join(outside, "target.txt")), { code: "ENOENT" });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
+  }
+});
 
 test("atomic replacement detects and preserves a target replaced after temp preparation", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "bridge-atomic-target-race-"));

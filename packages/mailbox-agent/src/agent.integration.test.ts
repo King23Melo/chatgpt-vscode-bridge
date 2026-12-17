@@ -1,9 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, rm, realpath, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, realpath, symlink, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,6 +14,7 @@ import { assignmentPlanFingerprint, makeDurableAssignment, transitionAssignment,
 const repo = "King23Melo/chatgpt-vscode-bridge";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 const agentEntry = path.join(root, "packages/mailbox-agent/src/agent.ts");
+const packagedAgentEntry = path.join(root, "packages/vscode-extension/agent/agent.js");
 
 function persistedState(base: ReturnType<typeof makeDurableAssignment>, state: ReturnType<typeof makeDurableAssignment>["state"], patch: Record<string, unknown> = {}) {
   return validateDurableAssignment({ ...base, ...patch, state, revision: base.revision + 1, updatedAt: new Date().toISOString() });
@@ -48,6 +51,7 @@ class AgentHarness {
   private readonly failedLabelWrites = new Map<number, number>();
   private readonly pauseRules = new Map<number, { marker: string; wait: Promise<void>; release: () => void }>();
   private readonly reachedPauses = new Set<number>();
+  readonly pauseArrivalOrder: number[] = [];
   private nextCommentId = 1;
   private readonly server = createServer((request, response) => { void this.handle(request, response); });
   endpoint = "";
@@ -89,6 +93,10 @@ class AgentHarness {
     this.failedCommentReads.set(issueNumber, count);
   }
 
+  clearCommentReadFailures(issueNumber: number): void {
+    this.failedCommentReads.delete(issueNumber);
+  }
+
   failAfterNextDurableStateWrite(issueNumber: number, count = 1): void {
     this.ambiguousStateWrites.set(issueNumber, count);
   }
@@ -101,12 +109,17 @@ class AgentHarness {
     return [...this.failedLabelWrites.values()].reduce((sum, count) => sum + count, 0);
   }
 
-  pauseComment(issueNumber: number, marker: string): () => void {
+  pauseComment(issueNumber: number, marker: string, failCommentReadsAfterRelease = 0): () => void {
     let release!: () => void;
     const wait = new Promise<void>(resolve => { release = resolve; });
     this.pauseRules.set(issueNumber, { marker, wait, release });
     this.reachedPauses.delete(issueNumber);
-    return release;
+    return () => {
+      // Arm the read fault atomically with releasing the paused POST. Polls
+      // that occurred while the POST was blocked cannot consume this budget.
+      if (failCommentReadsAfterRelease > 0) this.failedCommentReads.set(issueNumber, failCommentReadsAfterRelease);
+      release();
+    };
   }
 
   get isPauseReached(): boolean { return this.reachedPauses.size > 0; }
@@ -114,6 +127,10 @@ class AgentHarness {
 
   get remainingStateWriteFailures(): number {
     return [...this.failedStateWrites.values()].reduce((sum, count) => sum + count, 0);
+  }
+
+  get remainingCommentReadFailures(): number {
+    return [...this.failedCommentReads.values()].reduce((sum, count) => sum + count, 0);
   }
 
   private async handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
@@ -162,6 +179,7 @@ class AgentHarness {
         const pause = this.pauseRules.get(number);
         if (pause && commentBody.includes(pause.marker)) {
           this.reachedPauses.add(number);
+          this.pauseArrivalOrder.push(number);
           await pause.wait;
           if (this.pauseRules.get(number) === pause) this.pauseRules.delete(number);
         }
@@ -204,7 +222,7 @@ class AgentHarness {
     return JSON.stringify({ endpoint: this.endpoint, requests: this.requests, comments, child: output }, null, 2);
   }
 
-  spawnAgent(workspace: string, localAppData?: string, maxConcurrentTasks = 2, maxConcurrentAssignments = 2): ChildProcess {
+  spawnAgent(workspace: string, localAppData?: string, maxConcurrentTasks = 2, maxConcurrentAssignments = 2, allowWorkspaceMutationsInTests = true, entrypoint = agentEntry): ChildProcess {
     // Bind each assignment fixture to the temporary workspace used by this
     // real child process, and keep seeded lifecycle records consistent.
     for (const issue of this.issues) {
@@ -234,11 +252,12 @@ class AgentHarness {
         throw new Error("Invalid assignment fixture during workspace binding: " + (error instanceof Error ? error.message : "unknown"));
       }
     }
-    const child = spawn(process.execPath, ["--import", "tsx", agentEntry], {
+    const child = spawn(process.execPath, entrypoint === agentEntry ? ["--import", "tsx", entrypoint] : [entrypoint], {
       cwd: root,
       env: {
         ...process.env,
         BRIDGE_TEST_MODE: "1",
+        BRIDGE_TEST_ALLOW_WORKSPACE_MUTATIONS: allowWorkspaceMutationsInTests ? "1" : "0",
         BRIDGE_TEST_API_URL: this.endpoint,
         BRIDGE_MAILBOX_REPO: repo,
         BRIDGE_MAILBOX_ACTOR: "King23Melo",
@@ -1571,6 +1590,57 @@ test("live mailbox diagnostics and dashboard track concurrent running and held a
 });
 
 
+test("mailbox dispatch preserves scheduler rank order when issue retrieval order is reversed", async () => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "mqaphi-ranked-mailbox-dispatch-"));
+  const makeAssignment = (assignmentId: string) => ({
+    assignmentId,
+    expectedWorkspaceRoot: workspace,
+    assignmentRevision: 1,
+    objective: "Verify ranked assignment dispatch order at the mailbox boundary.",
+    guidelines: ["Read-only workspace listing only."],
+    steps: [{ id: "inspect", instruction: "List the workspace root.", operation: "workspace.list", args: { directory: "." } }]
+  });
+  const low = makeIssue(851, taskBody("ranked-low", "assignment.execute", makeAssignment("ranked-low")));
+  low.labels.push({ name: "critical-path:10" });
+  const middle = makeIssue(852, taskBody("ranked-middle", "assignment.execute", makeAssignment("ranked-middle")));
+  middle.labels.push({ name: "critical-path:50" });
+  const high = makeIssue(853, taskBody("ranked-high", "assignment.execute", makeAssignment("ranked-high")));
+  high.labels.push({ name: "critical-path:100" });
+  const harness = new AgentHarness([low, middle, high]);
+  const releaseHigh = harness.pauseComment(853, "<!-- bridge-assignment-started:ranked-high -->");
+  const releaseMiddle = harness.pauseComment(852, "<!-- bridge-assignment-started:ranked-middle -->");
+  let child: ChildProcess | undefined;
+  try {
+    await harness.start();
+    child = harness.spawnAgent(workspace, undefined, 4, 2);
+    await waitFor(
+      () => harness.isPauseReachedFor(853) && harness.isPauseReachedFor(852),
+      "the two highest-ranked assignments to reach the actual start boundary",
+      12_000,
+      () => harness.diagnostics(child!)
+    );
+    assert.deepEqual(harness.pauseArrivalOrder, [853, 852],
+      "reservation/start order must follow scheduler ranking, not mailbox retrieval order");
+    const diagnostic = JSON.parse(harness.diagnostics(child!)) as { child?: { stdout?: string } };
+    const leaseTrace = (diagnostic.child?.stdout ?? "").split(/\r?\n/)
+      .filter(line => line.includes("MQP-DISPATCH-LOCAL-LEASE"))
+      .map(line => line.match(/assignmentId=([^ ]+)/)?.[1]);
+    assert.deepEqual(leaseTrace, ["ranked-high", "ranked-middle"],
+      "the local slot-acquisition trace must record ranked order; this is not a shared durable reservation");
+    assert.equal(harness.isPauseReachedFor(851), false,
+      "the lower-ranked assignment must remain queued while both higher-ranked slots are held");
+    assert.equal(commentBodies(harness, 851).some(body => body.includes("<!-- bridge-assignment-started:ranked-low -->")), false);
+    assert.equal(commentBodies(harness, 851).some(body => body.includes("<!-- bridge-step-started:ranked-low:inspect -->")), false);
+  } finally {
+    releaseHigh();
+    releaseMiddle();
+    if (child) await stopAgent(child);
+    await harness.close();
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+
 test("mailbox scheduler holds exactly three concurrent assignment slots and leaves the fourth queued", async () => {
   const workspace = await mkdtemp(path.join(os.tmpdir(), "mqaphi-three-slot-mailbox-"));
   const makeAssignment = (assignmentId: string) => ({
@@ -1656,6 +1726,128 @@ test("mailbox scheduler holds exactly three concurrent assignment slots and leav
   }
 });
 
+
+test("dependency acceptance survives a stale running poll without duplicate recovery or dependent dispatch", async () => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "mqaphi-dependency-stale-poll-"));
+  const prerequisiteArgs = {
+    assignmentId: "dependency-prerequisite",
+    expectedWorkspaceRoot: workspace,
+    assignmentRevision: 1,
+    objective: "Complete prerequisite work while a poll retains a stale running snapshot.",
+    guidelines: ["Read-only workspace listing only."],
+    dependsOn: [],
+    testPollDelayAfterStateReadMs: 2500,
+    steps: [{ id: "inspect", instruction: "List the workspace root.", operation: "workspace.list", args: { directory: "." } }]
+  };
+  const dependentArgs = {
+    assignmentId: "dependency-dependent",
+    expectedWorkspaceRoot: workspace,
+    assignmentRevision: 1,
+    objective: "Remain blocked until explicit Lead Engineer acceptance.",
+    guidelines: ["Do not execute before prerequisite acceptance."],
+    dependsOn: ["dependency-prerequisite"],
+    steps: [{ id: "must-wait", instruction: "List the workspace root after acceptance.", operation: "workspace.list", args: { directory: "." } }]
+  };
+  const prerequisite = makeIssue(802, taskBody("dependency-prerequisite-task", "assignment.execute", prerequisiteArgs));
+  prerequisite.labels.push({ name: "critical-path:10" });
+  const dependent = makeIssue(803, taskBody("dependency-dependent-task", "assignment.execute", dependentArgs));
+  dependent.labels.push({ name: "critical-path:100" });
+  const harness = new AgentHarness([prerequisite, dependent]);
+  const releaseWorker = harness.pauseComment(802, "<!-- bridge-assignment-started:dependency-prerequisite-task -->");
+  let child: ChildProcess | undefined;
+  let stdout = "";
+  try {
+    await harness.start();
+    child = harness.spawnAgent(workspace);
+    child.stdout?.on("data", chunk => { stdout += String(chunk); });
+    await waitFor(
+      () => harness.isPauseReachedFor(802) && stdout.includes('"type":"test_stale_running_snapshot_observed"'),
+      "prerequisite worker barrier and stale running snapshot capture",
+      12_000,
+      () => harness.diagnostics(child!)
+    );
+
+    // The poll is now holding a running snapshot while the worker is prevented
+    // from completing. Release it, then require terminal persistence before
+    // issuing acceptance. The delayed poll must reconcile the newer revision.
+    releaseWorker();
+    await waitFor(
+      () => commentBodies(harness, 802).some(body => body.includes("<!-- bridge-result:dependency-prerequisite-task -->")),
+      "prerequisite result publication",
+      10_000,
+      () => harness.diagnostics(child!)
+    );
+    const readState = (number: number): Record<string, any> | undefined => {
+      const marker = "<!-- bridge-assignment-state:v1 -->";
+      const states = commentBodies(harness, number).filter(body => body.includes(marker));
+      const last = states.at(-1);
+      if (!last) return undefined;
+      try { return JSON.parse(last.slice(last.indexOf(marker) + marker.length).trim()); }
+      catch { return undefined; }
+    };
+    await waitFor(
+      () => readState(802)?.state === "agent-succeeded-awaiting-review" &&
+        readState(803)?.state === "queued" &&
+        dependent.labels.some(label => label.name === "bridge-blocked"),
+      "prerequisite awaiting review and dependent still blocked",
+      10_000,
+      () => harness.diagnostics(child!)
+    );
+    assert.equal(prerequisite.labels.some(label => label.name === "bridge-blocked"), false,
+      "ordinary queued eligible prerequisite must not inherit the dependency-blocked label");
+    assert.equal(dependent.labels.some(label => label.name === "bridge-blocked"), true,
+      "higher critical-path score must not bypass Lead Engineer dependency acceptance");
+    assert.equal(commentBodies(harness, 803).some(body => body.includes("<!-- bridge-started:dependency-dependent-task -->")), false);
+
+    harness.addComment(802, "/bridge accept dependency-prerequisite");
+    await waitFor(
+      () => readState(802)?.state === "lead-engineer-accepted" &&
+        commentBodies(harness, 803).some(body => body.includes("<!-- bridge-result:dependency-dependent-task -->")),
+      "Lead Engineer acceptance and dependent completion",
+      15_000,
+      () => harness.diagnostics(child!)
+    );
+    await waitFor(
+      () => stdout.includes('"type":"test_stale_running_snapshot_reconciled"'),
+      "stale poll to reconcile the prerequisite's newer accepted/terminal state",
+      10_000,
+      () => harness.diagnostics(child!)
+    );
+
+    const prerequisiteStates = commentBodies(harness, 802)
+      .filter(body => body.includes("<!-- bridge-assignment-state:v1 -->"))
+      .map(body => JSON.parse(body.slice(body.indexOf("-->") + 3).trim()));
+    const dependentStates = commentBodies(harness, 803)
+      .filter(body => body.includes("<!-- bridge-assignment-state:v1 -->"))
+      .map(body => JSON.parse(body.slice(body.indexOf("-->") + 3).trim()));
+    assert.equal(prerequisiteStates.some(state => state.state === "failed-awaiting-resolution"), false,
+      "stale running snapshot must not overwrite a newer successful prerequisite state");
+    assert.equal(prerequisiteStates.at(-1).state, "lead-engineer-accepted");
+    assert.equal(prerequisiteStates.at(-1).slotHeld, false);
+    assert.equal(dependentStates.at(-1).state, "agent-succeeded-awaiting-review");
+    assert.equal(dependentStates.at(-1).slotHeld, false);
+    for (const states of [prerequisiteStates, dependentStates]) {
+      const revisions = states.map(state => state.revision);
+      assert.deepEqual(revisions, [...new Set(revisions)].sort((a, b) => a - b),
+        "durable lifecycle revisions must be strictly increasing without duplicate writes");
+    }
+    assert.equal(
+      commentBodies(harness, 803).filter(body => body.includes("<!-- bridge-started:dependency-dependent-task -->")).length,
+      1,
+      "dependent must be dispatched exactly once after acceptance"
+    );
+    assert.equal(
+      commentBodies(harness, 803).filter(body => body.includes("<!-- bridge-step-started:dependency-dependent-task:must-wait -->")).length,
+      1,
+      "dependent operation must start exactly once"
+    );
+  } finally {
+    releaseWorker();
+    if (child) await stopAgent(child);
+    await harness.close();
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
 
 test("dependent assignment stays blocked until its prerequisite is Lead Engineer accepted", async () => {
   const workspace = await mkdtemp(path.join(os.tmpdir(), "mqaphi-dependency-acceptance-gate-"));
@@ -1880,6 +2072,80 @@ test("non-Git classification is consistent across status, diagnostics and assign
     assert.equal(report.gitEvidence.after.available, false);
     assert.equal(report.gitEvidence.after.reason, "not-a-repository");
   } finally {
+    if (child) await stopAgent(child);
+    await harness.close();
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+test("finalizer comment-read failures retain the execution slot until a later authoritative poll", async () => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "mqaphi-finalizer-slot-retention-"));
+  const firstArgs = {
+    assignmentId: "finalizer-slot-owner",
+    objective: "Complete while the finalizer cannot read its durable state",
+    guidelines: ["Read-only workspace listing only."],
+    steps: [{ id: "inspect-first", instruction: "List the workspace root.", operation: "workspace.list", args: { directory: "." } }]
+  };
+  const secondArgs = {
+    assignmentId: "finalizer-slot-waiter",
+    objective: "Remain queued until the first assignment's slot is authoritatively reconciled",
+    guidelines: ["Read-only workspace listing only."],
+    steps: [{ id: "inspect-second", instruction: "List the workspace root.", operation: "workspace.list", args: { directory: "." } }]
+  };
+  const first = makeIssue(1112, taskBody("finalizer-slot-owner-task", "assignment.execute", firstArgs));
+  const second = makeIssue(1113, taskBody("finalizer-slot-waiter-task", "assignment.execute", secondArgs));
+  const harness = new AgentHarness([first, second]);
+  const releaseResult = harness.pauseComment(1112, "<!-- bridge-result:finalizer-slot-owner-task -->", 1000);
+  let child: ChildProcess | undefined;
+  try {
+    await harness.start();
+    child = harness.spawnAgent(workspace, undefined, 2, 1);
+    await waitFor(
+      () => harness.isPauseReachedFor(1112),
+      "first assignment result publication barrier",
+      10_000,
+      () => harness.diagnostics(child!)
+    );
+
+    // Keep comment reads failing across the finalizer and subsequent scheduler
+    // polls. The semaphore lease must remain held even though the durable record
+    // already says the worker completed.
+    releaseResult();
+
+    await waitFor(
+      () => harness.diagnostics(child!).includes("Could not reconcile final assignment state for issue #1112; retaining execution slot"),
+      "worker finalizer to observe the injected durable-state read failure",
+      10_000,
+      () => harness.diagnostics(child!)
+    );
+    assert.ok(harness.remainingCommentReadFailures > 0, "read failures must remain armed while the lease-retention assertion is made");
+    assert.equal(
+      commentBodies(harness, 1113).some(body => body.includes("<!-- bridge-started:finalizer-slot-waiter-task -->")),
+      false,
+      "queued assignment must not start while the first assignment's authoritative state remains unreadable"
+    );
+    assert.equal(
+      commentBodies(harness, 1113).some(body => body.includes("<!-- bridge-result:finalizer-slot-waiter-task -->")),
+      false,
+      "queued assignment must not complete while the first assignment retains the slot"
+    );
+
+    // Permit the next scheduler poll to read the durable terminal record. Only
+    // that successful reconstruction is allowed to release the retained lease.
+    harness.clearCommentReadFailures(1112);
+    await waitFor(
+      () => commentBodies(harness, 1113).some(body => body.includes("<!-- bridge-result:finalizer-slot-waiter-task -->")),
+      "queued assignment dispatch after a successful authoritative poll releases the slot",
+      10_000,
+      () => harness.diagnostics(child!)
+    );
+    const ownerStates = commentBodies(harness, 1112)
+      .filter(body => body.includes("<!-- bridge-assignment-state:v1 -->"))
+      .map(body => JSON.parse(body.slice(body.indexOf("-->") + 3).trim()));
+    assert.equal(ownerStates.at(-1)?.state, "agent-succeeded-awaiting-review");
+    assert.equal(ownerStates.at(-1)?.slotHeld, false);
+  } finally {
+    releaseResult();
     if (child) await stopAgent(child);
     await harness.close();
     await rm(workspace, { recursive: true, force: true });
@@ -2228,6 +2494,16 @@ test("mailbox blocks malformed and duplicate ranking labels without stalling ind
       12_000,
       () => harness.diagnostics(child!)
     );
+    const pollCount = () => harness.requests.filter(request =>
+      request.startsWith("GET ") && request.includes("/issues?state=open&labels=bridge-task")
+    ).length;
+    const pollsAfterIndependent = pollCount();
+    await waitFor(
+      () => pollCount() >= pollsAfterIndependent + 3,
+      "three further scheduler polls preserving malformed-ranking blocked labels",
+      8_000,
+      () => harness.diagnostics(child!)
+    );
     const latestState = (number: number): Record<string, unknown> | undefined => {
       const marker = "<!-- bridge-assignment-state:v1 -->";
       const body = commentBodies(harness, number).filter(item => item.includes(marker)).at(-1);
@@ -2245,5 +2521,122 @@ test("mailbox blocks malformed and duplicate ranking labels without stalling ind
     if (child) await stopAgent(child);
     await harness.close();
     await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+
+test("unqualified direct workspace mutations fail closed before approval and filesystem side effects", async () => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "mqaphi-mutation-gate-"));
+  const localAppData = await mkdtemp(path.join(os.tmpdir(), "mqaphi-mutation-gate-data-"));
+  const existingPath = path.join(workspace, "existing.txt");
+  await writeFile(existingPath, "preserve-this-content", { flag: "wx" });
+  const createIssue = makeIssue(1301, taskBody("mutation-gate-create", "workspace.create", {
+    path: "must-not-be-created.txt", content: "must-not-write"
+  }));
+  const writeIssue = makeIssue(1302, taskBody("mutation-gate-write", "workspace.write", {
+    path: "existing.txt", content: "must-not-replace",
+    expectedSha256: createHash("sha256").update("preserve-this-content").digest("hex")
+  }));
+  const harness = new AgentHarness([createIssue, writeIssue]);
+  let child: ChildProcess | undefined;
+  try {
+    await harness.start();
+    child = harness.spawnAgent(workspace, localAppData, 2, 2, false);
+    for (const [number, taskId] of [[1301, "mutation-gate-create"], [1302, "mutation-gate-write"]] as const) {
+      await waitFor(
+        () => commentBodies(harness, number).some(body => body.includes(`<!-- bridge-result:${taskId} -->`)),
+        `fail-closed result for ${taskId}`,
+        8_000,
+        () => harness.diagnostics(child!)
+      );
+      const body = commentBodies(harness, number).find(item => item.includes(`<!-- bridge-result:${taskId} -->`)) ?? "";
+      assert.match(body, /disabled pending verified native filesystem containment/);
+    }
+    await assert.rejects(import("node:fs/promises").then(fs => fs.access(path.join(workspace, "must-not-be-created.txt"))));
+    assert.equal(await readFile(existingPath, "utf8"), "preserve-this-content");
+    await assert.rejects(realpath(path.join(localAppData, "TheBridge")));
+  } finally {
+    if (child) await stopAgent(child);
+    await harness.close();
+    await rm(workspace, { recursive: true, force: true });
+    await rm(localAppData, { recursive: true, force: true });
+  }
+});
+
+test("assignment containing a mutation is rejected before its first step starts", async () => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "mqaphi-assignment-mutation-gate-"));
+  const args = {
+    assignmentId: "mutation-gate-assignment",
+    objective: "Prove a mixed assignment is rejected before any step executes while mutation containment is unqualified.",
+    guidelines: ["No step may run when the immutable plan includes a blocked mutation."],
+    steps: [
+      { id: "read-first", instruction: "This read-only step must not start because a later mutation is blocked.", operation: "workspace.list", args: { directory: "." } },
+      { id: "create-second", instruction: "This file must never be created.", operation: "workspace.create", args: { path: "must-not-exist.txt", content: "blocked" } }
+    ]
+  };
+  const issue = makeIssue(1303, taskBody("assignment-mutation-gate", "assignment.execute", args));
+  const harness = new AgentHarness([issue]);
+  let child: ChildProcess | undefined;
+  try {
+    await harness.start();
+    child = harness.spawnAgent(workspace, undefined, 2, 2, false);
+    await waitFor(
+      () => commentBodies(harness, 1303).some(body => body.includes("<!-- bridge-result:assignment-mutation-gate -->")),
+      "blocked assignment terminal result",
+      10_000,
+      () => harness.diagnostics(child!)
+    );
+    const bodies = commentBodies(harness, 1303);
+    const result = bodies.find(body => body.includes("<!-- bridge-result:assignment-mutation-gate -->")) ?? "";
+    assert.match(result, /Assignment rejected before (?:execution|initialization)/);
+    assert.equal(bodies.some(body => body.includes("<!-- bridge-assignment-started:assignment-mutation-gate -->")), false);
+    assert.equal(bodies.some(body => body.includes("<!-- bridge-step-started:assignment-mutation-gate:")), false);
+    await assert.rejects(import("node:fs/promises").then(fs => fs.access(path.join(workspace, "must-not-exist.txt"))));
+  } finally {
+    if (child) await stopAgent(child);
+    await harness.close();
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+
+test("packaged VSIX mailbox-agent runtime rejects mutations even when every test override flag is populated", async () => {
+  assert.equal(existsSync(packagedAgentEntry), true, "Packaged agent must be built before qualification.");
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "mqaphi-packaged-runtime-gate-"));
+  const localAppData = await mkdtemp(path.join(os.tmpdir(), "mqaphi-packaged-runtime-data-"));
+  const existingPath = path.join(workspace, "existing.txt");
+  await writeFile(existingPath, "preserve-packaged-runtime-content", { flag: "wx" });
+  const createIssue = makeIssue(1391, taskBody("packaged-runtime-create", "workspace.create", {
+    path: "packaged-runtime-must-not-exist.txt", content: "must-not-write"
+  }));
+  const writeIssue = makeIssue(1392, taskBody("packaged-runtime-write", "workspace.write", {
+    path: "existing.txt", content: "must-not-replace",
+    expectedSha256: createHash("sha256").update("preserve-packaged-runtime-content").digest("hex")
+  }));
+  const harness = new AgentHarness([createIssue, writeIssue]);
+  let child: ChildProcess | undefined;
+  try {
+    await harness.start();
+    // Deliberately populate every test override. The exact compiled agent.js
+    // copied into the extension package must still reject workspace mutation.
+    child = harness.spawnAgent(workspace, localAppData, 2, 2, true, packagedAgentEntry);
+    for (const [number, taskId] of [[1391, "packaged-runtime-create"], [1392, "packaged-runtime-write"]] as const) {
+      await waitFor(
+        () => commentBodies(harness, number).some(body => body.includes(`<!-- bridge-result:${taskId} -->`)),
+        `packaged runtime fail-closed result for ${taskId}`,
+        10_000,
+        () => harness.diagnostics(child!)
+      );
+      const body = commentBodies(harness, number).find(item => item.includes(`<!-- bridge-result:${taskId} -->`)) ?? "";
+      assert.match(body, /disabled pending verified native filesystem containment/);
+    }
+    await assert.rejects(import("node:fs/promises").then(fs => fs.access(path.join(workspace, "packaged-runtime-must-not-exist.txt"))));
+    assert.equal(await readFile(existingPath, "utf8"), "preserve-packaged-runtime-content");
+    await assert.rejects(realpath(path.join(localAppData, "TheBridge")));
+  } finally {
+    if (child) await stopAgent(child);
+    await harness.close();
+    await rm(workspace, { recursive: true, force: true });
+    await rm(localAppData, { recursive: true, force: true });
   }
 });

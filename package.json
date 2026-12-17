@@ -11,8 +11,8 @@
   },
   "scripts": {
     "typecheck": "npm run typecheck --workspaces --if-present",
-    "test": "node --import tsx --test packages/mailbox-agent/src/policy.test.ts packages/mailbox-agent/src/protocol.test.ts packages/mailbox-agent/src/concurrency.test.ts packages/mailbox-agent/src/assignment-scheduler.test.ts packages/mailbox-agent/src/assignment-lifecycle.test.ts packages/mailbox-agent/src/git-output.test.ts packages/mailbox-agent/src/agent.integration.test.ts packages/mailbox-agent/src/workspace-identity.test.ts packages/vscode-extension/test/agent-output.test.ts packages/vscode-extension/test/workspace-root.test.ts packages/mailbox-agent/src/isolation-readiness.test.ts packages/mailbox-agent/src/failure-classification.test.ts",
-    "validate": "npm run typecheck && npm test",
+    "test": "node --import tsx --test packages/mailbox-agent/src/policy.test.ts packages/mailbox-agent/src/protocol.test.ts packages/mailbox-agent/src/concurrency.test.ts packages/mailbox-agent/src/assignment-scheduler.test.ts packages/mailbox-agent/src/assignment-lifecycle.test.ts packages/mailbox-agent/src/git-output.test.ts packages/mailbox-agent/src/agent.integration.test.ts packages/mailbox-agent/src/workspace-identity.test.ts packages/vscode-extension/test/agent-output.test.ts packages/vscode-extension/test/workspace-root.test.ts packages/mailbox-agent/src/isolation-readiness.test.ts packages/mailbox-agent/src/failure-classification.test.ts packages/mailbox-agent/src/mutation-capability.test.ts",
+    "validate": "npm run typecheck && npm run build --workspace=the-bridge-vscode && npm test",
     "test:mutation": "stryker run",
     "test:extension-host": "npm run build --workspace=the-bridge-vscode && node packages/vscode-extension/test/runTest.mjs"
   },

@@ -5,12 +5,13 @@ import { createInterface } from "node:readline";
 import { lstat, readdir, realpath, stat, statfs } from "node:fs/promises";
 import path from "node:path";
 import { readWorkspaceFile, createWorkspaceFile, replaceWorkspaceFile, restoreWorkspaceBackup, inspectWorkspaceBackup, listWorkspaceBackups, preflightAssignmentWorkspace, assertSafeRelativePath, resolveWorkspaceFile, type BackupMetadata } from "./policy.js";
-import { parseTask, isAuthorizedActor } from "./protocol.js";
+import { parseTask, isAuthorizedActor, isMutatingOperation as isMutating } from "./protocol.js";
 import { AssignmentSlots, MutationLock, ApprovalRegistry, PendingInvalidations, runCheckpointedSequentially } from "./concurrency.js";
 import { parseGitNameOnlyResult, gitPushRefspec, gitAddArguments, gitDiffArguments, validateGitPushRemote, classifyGitFailure } from "./git-output.js";
 import { makeDurableAssignment, dispatchAssignment, startAssignmentStep, pauseAssignmentAtCheckpoint, failAssignmentStep, failAssignment, markAssignmentSucceeded, transitionAssignment, recoverInterruptedAssignment, assignmentPlanFingerprint, bindAssignmentPlan, migrateLegacyDurableAssignment, markAssignmentIntegrityFailure, checkpointAssignmentStep, applyLeadEngineerCommand, invalidateDurableDependents, countOccupiedSlots, parseLeadEngineerCommand, validateDurableAssignment, validateAssignmentCollection, assertAssignmentCanInitialize, assertAssignmentEnvelopeIdentity, hasAssignmentProgressMarker, type DurableAssignment } from "./assignment-lifecycle.js";
 import { assertWorkspaceIdentity, redactGitRemote, findSensitiveFilenameCandidates } from "./workspace-identity.js";
 import { getIsolationReadiness } from "./isolation-readiness.js";
+import { testMutationCapabilityEnabled } from "./mutation-capability.js";
 import { classifyAssignmentFailure } from "./failure-classification.js";
 
 const execFileAsync = promisify(execFile);
@@ -655,6 +656,9 @@ async function inspectGitPushTarget(): Promise<GitPushTarget> {
 }
 
 async function execute(issueNumber: number, task: ReturnType<typeof parseTask>, approvalGranted = false, approvedBackupSnapshot?: BackupMetadata, approvedGitPushTarget?: GitPushTarget, expectedWorkspaceRoot?: string) {
+  if (isMutating(task.operation) && !testOnlyMutationCapabilityEnabled()) {
+    throw new Error(`Workspace mutation capability is disabled pending verified native filesystem containment (#169). Operation "${task.operation}" was rejected before approval or side effects.`);
+  }
   if (expectedWorkspaceRoot) await assertWorkspaceIdentity(expectedWorkspaceRoot, workspace!, activeWorkspaceRoot);
   const a = task.args;
   switch (task.operation) {
@@ -1119,6 +1123,10 @@ async function runAssignment(issue: any, task: ReturnType<typeof parseTask>, dur
   const objective = String(task.args.objective);
   const guidelines = task.args.guidelines as string[];
   const steps = task.args.steps as Array<{ id: string; instruction: string; operation: string; args: Record<string, unknown> }>;
+  const blockedMutation = testOnlyMutationCapabilityEnabled() ? undefined : steps.find(step => isMutating(step.operation));
+  if (blockedMutation) {
+    throw new Error(`Assignment rejected before execution: step "${blockedMutation.id}" requests "${blockedMutation.operation}", which is disabled pending verified native filesystem containment (#169). No assignment steps were started.`);
+  }
   const completed: Array<{ id: string; operation: string; result: unknown }> = [];
   const startIndex = durable.nextStepIndex;
   const testPauseAfterCheckpoint = process.env.BRIDGE_TEST_MODE === "1" && Number.isSafeInteger(task.args.testPauseAfterCheckpoint)
@@ -1309,9 +1317,11 @@ const assignmentReleases = new Map<number, () => void>();
 const mutationLock = new MutationLock();
 const pendingInvalidations = new PendingInvalidations();
 
-function isMutating(operation: string): boolean {
-  return operation === "workspace.validate" || operation === "workspace.install" || operation === "workspace.create" || operation === "workspace.write" ||
-    operation === "workspace.restore" || operation === "git.create_branch" || operation === "git.commit" || operation === "git.push";
+function testOnlyMutationCapabilityEnabled(): boolean {
+  // The opt-in is restricted to the TypeScript source entry used by the isolated
+  // integration harness. The packaged runtime is compiled to agent.js; even a
+  // deliberately populated test environment cannot enable mutations there.
+  return testMutationCapabilityEnabled(import.meta.url, process.env);
 }
 
 function requiresInteractiveScriptApproval(value: unknown): boolean {
@@ -1366,6 +1376,18 @@ async function processIssue(issue: any): Promise<void> {
   try {
     task = parseTask(issue.body);
     envelopeValidated = true;
+    if (!testOnlyMutationCapabilityEnabled()) {
+      if (isMutating(task.operation)) {
+        throw new Error(`Workspace mutation capability is disabled pending verified native filesystem containment (#169). Operation "${task.operation}" was rejected before approval, assignment state changes or filesystem side effects.`);
+      }
+      if (task.operation === "assignment.execute") {
+        const plannedSteps = task.args.steps as Array<{ id: string; operation: string }>;
+        const blockedStep = plannedSteps.find(step => isMutating(step.operation));
+        if (blockedStep) {
+          throw new Error(`Assignment rejected before initialization: step "${blockedStep.id}" requests "${blockedStep.operation}", which is disabled pending verified native filesystem containment (#169). No assignment steps were started.`);
+        }
+      }
+    }
     if (task.operation === "assignment.execute") {
       durable = await ensureAssignmentState(issue, task);
       await assertTaskWorkspaceIdentity(task);
@@ -1760,9 +1782,20 @@ async function poll() {
       console.error(`Could not report held assignment ${record.assignmentId}: ${error instanceof Error ? error.message : "unknown"}`);
     }
   }
+  // Reconcile in-memory slot leases only from successfully reconstructed,
+  // validated durable records. A worker finalizer that could not read its
+  // authoritative state deliberately leaves its lease held; this poll is the
+  // recovery path once GitHub state becomes readable again.
+  for (const record of currentRecords) {
+    if (activeTasks.has(record.issueNumber) || record.slotHeld === true) continue;
+    const release = assignmentReleases.get(record.issueNumber);
+    if (release) {
+      release();
+      assignmentReleases.delete(record.issueNumber);
+    }
+  }
   const occupied = countOccupiedSlots(currentRecords);
   const available = Math.max(0, maxConcurrentAssignments - occupied);
-  const eligible = new Set<string>();
   const invalidRankingIds = new Set<string>();
   const issueByNumber = new Map(issues.map((issue: any) => [issue.number, issue]));
   // Scheduler helpers are initialized above for label reconciliation and reused here.
@@ -1785,14 +1818,42 @@ async function poll() {
       ...(r.lastDispatchedAt ? { lastDispatchedAt: r.lastDispatchedAt } : {})
     };
   });
-  for (const selected of selectEligibleAssignments(graph, Math.min(3, available))) eligible.add(selected.id);
+  // Keep ranked order through the actual reservation/start boundary.
+  const selectedAssignments = selectEligibleAssignments(graph, Math.min(3, available));
+  const selectedAssignmentIds = new Set(selectedAssignments.map(record => record.id));
+  const assignmentIssueNumbers = new Set<number>();
   for (const issue of issues) {
+    if (issue.pull_request) continue;
+    try {
+      if (parseTask(issue.body).operation === "assignment.execute") assignmentIssueNumbers.add(issue.number);
+    } catch { /* Malformed envelopes follow the ordinary failure-reporting path. */ }
+  }
+  const rankedAssignmentIssues = selectedAssignments
+    .map(selected => {
+      const record = currentRecords.find(item => item.assignmentId === selected.id);
+      return record ? issueByNumber.get(record.issueNumber) : undefined;
+    })
+    .filter((issue): issue is any => issue !== undefined);
+  // Keep non-assignment mailbox positions/order; substitute the ranked sequence
+  // into assignment positions and omit every unselected assignment issue.
+  const dispatchIssues: any[] = [];
+  let nextRankedAssignment = 0;
+  for (const issue of issues) {
+    if (issue.pull_request) continue;
+    if (assignmentIssueNumbers.has(issue.number)) {
+      const rankedIssue = rankedAssignmentIssues[nextRankedAssignment++];
+      if (rankedIssue) dispatchIssues.push(rankedIssue);
+      continue;
+    }
+    dispatchIssues.push(issue);
+  }
+  for (const issue of dispatchIssues) {
     if (stopping) break;
     if (issue.pull_request || processed.has(issue.number) || activeTasks.has(issue.number)) continue;
     let isAssignment = false;
     try { isAssignment = parseTask(issue.body).operation === "assignment.execute"; }
     catch { /* Invalid tasks are still picked up and reported as failures. */ }
-    if (isAssignment && !eligible.has(String(parseTask(issue.body).args.assignmentId))) {
+    if (isAssignment && !selectedAssignmentIds.has(String(parseTask(issue.body).args.assignmentId))) {
       const assignmentId = String(parseTask(issue.body).args.assignmentId);
       const record = currentRecords.find(item => item.assignmentId === assignmentId);
       if (record?.state === "queued" && (record.dependsOn.length > 0 || invalidRankingIds.has(assignmentId)) &&
@@ -1813,17 +1874,32 @@ async function poll() {
     }
     const releaseAssignment = isAssignment ? assignmentSlots.acquire() : undefined;
     if (isAssignment && !releaseAssignment) continue;
+    if (releaseAssignment) {
+      const assignmentId = String(parseTask(issue.body).args.assignmentId);
+      const rank = selectedAssignments.findIndex(record => record.id === assignmentId) + 1;
+      console.info(`MQP-DISPATCH-LOCAL-LEASE: assignmentId=${assignmentId} issue=${issue.number} rank=${rank} pool=process-local`);
+    }
     processed.add(issue.number);
     if (releaseAssignment) assignmentReleases.set(issue.number, releaseAssignment);
     const taskPromise = processIssue(issue).finally(async () => {
       const parsed = (() => { try { return parseTask(issue.body); } catch { return undefined; } })();
       if (parsed?.operation === "assignment.execute") {
-        const state = await readAssignmentState(issue.number, parsed).catch(() => undefined);
-        if (state?.state === "failed-awaiting-resolution" || state?.state === "invalidated-dependency-review") {
-          // Keep the logical slot occupied across polls and process restarts.
-          // Keep the release callback so an authorized Lead Engineer resolution can free this slot.
-        } else {
-          assignmentReleases.get(issue.number)?.(); assignmentReleases.delete(issue.number);
+        let state: DurableAssignment | undefined;
+        try {
+          state = await readAssignmentState(issue.number, parsed);
+        } catch (error) {
+          // Unknown/corrupt durable state is not evidence that the assignment
+          // released its slot. Retain the lease for the next authoritative poll.
+          console.error(`Could not reconcile final assignment state for issue #${issue.number}; retaining execution slot: ${error instanceof Error ? error.message : "unknown error"}`);
+          state = undefined;
+        }
+        if (state?.slotHeld === true ||
+            state?.state === "failed-awaiting-resolution" ||
+            state?.state === "invalidated-dependency-review") {
+          // Keep the logical slot occupied until an authoritative read proves release.
+        } else if (state) {
+          assignmentReleases.get(issue.number)?.();
+          assignmentReleases.delete(issue.number);
         }
       } else { assignmentReleases.get(issue.number)?.(); assignmentReleases.delete(issue.number); }
       // Keep the worker registered until terminal state reconciliation and slot

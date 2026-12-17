@@ -105,7 +105,8 @@
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
     "build": "tsc -p tsconfig.json && npm run build --workspace=@the-bridge/mailbox-agent && node scripts/copy-agent.mjs",
-    "package": "npm run build && vsce package --no-dependencies --out mqaphi-vscode-0.11.3.vsix"
+    "package": "npm run build && vsce package --no-dependencies --out mqaphi-vscode-0.11.3.vsix",
+    "test:vsix": "node test/runVsixTest.mjs"
   },
   "devDependencies": {
     "@types/vscode": "1.95.0",

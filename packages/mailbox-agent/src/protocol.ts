@@ -14,10 +14,31 @@ export interface AssignmentStep {
   args: Record<string, unknown>;
 }
 
-const ALLOWED_OPERATIONS = new Set([
-  "workspace.status", "workspace.backups", "workspace.diagnostics", "workspace.isolation.status", "workspace.list", "workspace.read", "workspace.search", "workspace.validate", "workspace.install", "workspace.create", "workspace.write", "workspace.restore",
-  "git.diff", "git.create_branch", "git.commit", "git.push", "assignment.execute"
-]);
+export const OPERATION_MUTABILITY = {
+  "workspace.status": "read-only",
+  "workspace.backups": "read-only",
+  "workspace.diagnostics": "read-only",
+  "workspace.isolation.status": "read-only",
+  "workspace.list": "read-only",
+  "workspace.read": "read-only",
+  "workspace.search": "read-only",
+  "workspace.validate": "mutating",
+  "workspace.install": "mutating",
+  "workspace.create": "mutating",
+  "workspace.write": "mutating",
+  "workspace.restore": "mutating",
+  "git.diff": "read-only",
+  "git.create_branch": "mutating",
+  "git.commit": "mutating",
+  "git.push": "mutating",
+  "assignment.execute": "composite"
+} as const;
+
+export function isMutatingOperation(operation: string): boolean {
+  return OPERATION_MUTABILITY[operation as keyof typeof OPERATION_MUTABILITY] === "mutating";
+}
+
+const ALLOWED_OPERATIONS = new Set<string>(Object.keys(OPERATION_MUTABILITY));
 const ASSIGNMENT_STEP_OPERATIONS = new Set([...ALLOWED_OPERATIONS].filter(operation => operation !== "assignment.execute"));
 
 function requireString(args: Record<string, unknown>, key: string, options: { nonEmpty?: boolean; maxLength?: number } = {}): string {

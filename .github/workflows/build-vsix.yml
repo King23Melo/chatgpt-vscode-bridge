@@ -42,6 +42,12 @@ jobs:
         run: npm audit --audit-level=low
       - name: Build VSIX
         run: npm run package --workspace=the-bridge-vscode
+      - name: Qualify extracted VSIX extension host (Ubuntu)
+        if: matrix.name == 'ubuntu'
+        run: xvfb-run -a npm run test:vsix --workspace=the-bridge-vscode
+      - name: Qualify extracted VSIX extension host (Windows)
+        if: matrix.name == 'windows'
+        run: npm run test:vsix --workspace=the-bridge-vscode
       - name: Upload VSIX artifact
         uses: actions/upload-artifact@v4
         with:

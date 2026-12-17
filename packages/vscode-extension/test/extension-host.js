@@ -25,24 +25,28 @@ async function run() {
   assert.equal(vscode.workspace.workspaceFolders?.length, 1,
     "the extension-host smoke test must start with exactly one workspace folder");
 
-  const warnings = [];
-  const originalWarning = vscode.window.showWarningMessage;
-  vscode.window.showWarningMessage = async (...args) => {
-    warnings.push(String(args[0]));
-    return undefined;
-  };
-  try {
-    // The test profile has no stored GitHub token; startup must refuse to spawn
-    // a mailbox process rather than treating missing credentials as permission.
-    await vscode.commands.executeCommand("theBridge.startMailbox");
-    assert.ok(warnings.some(message => /Connect the GitHub mailbox first/.test(message)),
-      "single-workspace startup without a token must be rejected");
-    await vscode.commands.executeCommand("theBridge.showStatus");
-    await vscode.commands.executeCommand("theBridge.showDashboard");
-    await vscode.commands.executeCommand("theBridge.refreshRecovery");
-  } finally {
-    vscode.window.showWarningMessage = originalWarning;
+  const vsixSmoke = process.env.MQP_VSIX_SMOKE === "1";
+  if (!vsixSmoke) {
+    const warnings = [];
+    const originalWarning = vscode.window.showWarningMessage;
+    vscode.window.showWarningMessage = async (...args) => {
+      warnings.push(String(args[0]));
+      return undefined;
+    };
+    try {
+      // The source extension-host suite verifies that missing credentials
+      // reject startup. The artifact smoke test focuses on loading the exact
+      // packaged extension and byte-for-byte payload parity.
+      await vscode.commands.executeCommand("theBridge.startMailbox");
+      assert.ok(warnings.some(message => /Connect the GitHub mailbox first/.test(message)),
+        "single-workspace startup without a token must be rejected");
+    } finally {
+      vscode.window.showWarningMessage = originalWarning;
+    }
   }
+  await vscode.commands.executeCommand("theBridge.showStatus");
+  await vscode.commands.executeCommand("theBridge.showDashboard");
+  await vscode.commands.executeCommand("theBridge.refreshRecovery");
   console.log("MQP-EXTENSION-HOST-TEST: passed");
 }
 module.exports = { run };
