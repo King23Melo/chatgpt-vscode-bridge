@@ -7,11 +7,16 @@ import { mkdtemp, rm, realpath, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { assignmentPlanFingerprint, makeDurableAssignment, transitionAssignment } from "./assignment-lifecycle.js";
+import { assignmentPlanFingerprint, makeDurableAssignment, transitionAssignment, validateDurableAssignment } from "./assignment-lifecycle.js";
 
 const repo = "King23Melo/chatgpt-vscode-bridge";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 const agentEntry = path.join(root, "packages/mailbox-agent/src/agent.ts");
+
+function persistedState(base: ReturnType<typeof makeDurableAssignment>, state: ReturnType<typeof makeDurableAssignment>["state"], patch: Record<string, unknown> = {}) {
+  return validateDurableAssignment({ ...base, ...patch, state, revision: base.revision + 1, updatedAt: new Date().toISOString() });
+}
+
 
 type MockIssue = { number: number; body: string; user: { login: string }; labels: { name: string }[] };
 type MockComment = { id: number; user: { login: string }; body: string };
@@ -330,7 +335,7 @@ test("rejection of an accepted prerequisite invalidates a live dependent before 
     assignmentId: "root-assignment", issueNumber: 703, taskId: "root-task", dependsOn: [],
     planSha256: assignmentPlanFingerprint(rootTask)
   });
-  const rootSucceeded = transitionAssignment(rootBase, { state: "agent-succeeded-awaiting-review", slotHeld: false });
+  const rootSucceeded = persistedState(rootBase, "agent-succeeded-awaiting-review", { slotHeld: false });
   const rootAccepted = transitionAssignment(rootSucceeded, {
     state: "lead-engineer-accepted", slotHeld: false,
     leadEngineer: { decision: "accepted", actor: "King23Melo", at: new Date().toISOString() }
@@ -936,6 +941,7 @@ test("user-authored assignment scope authorizes routine file creation without a 
     assignmentId: "autonomy-proof",
     objective: "Create one explicitly scoped file without interrupting the user for per-file approval",
     guidelines: ["Stay within the selected workspace", "Create only the named file"],
+    testPollDelayAfterStateReadMs: 1000,
     steps: [{
       id: "create-scoped-file",
       instruction: "Create the file explicitly named in this assignment",
@@ -959,6 +965,8 @@ test("user-authored assignment scope authorizes routine file creation without a 
     );
     assert.equal(stdout.includes('"type":"approval_required"'), false,
       "routine assignment-scoped file creation must not request a separate approval");
+    assert.equal(stdout.includes('"type":"test_stale_running_snapshot_reconciled"'), true,
+      "poll must re-read the durable terminal state rather than recover its stale running snapshot");
     const fs = await import("node:fs/promises");
     assert.equal(await fs.readFile(path.join(workspace, "mqaphi-scoped-work.txt"), "utf8"),
       "Created under task-scoped authorization.\\n");
@@ -1338,7 +1346,7 @@ test("durable accepted state retries lifecycle-label reconciliation after a tran
     expectedWorkspaceRoot: workspace,
     envelopeRevision: 1
   });
-  const succeeded = transitionAssignment(queued, { state: "agent-succeeded-awaiting-review", slotHeld: false });
+  const succeeded = persistedState(queued, "agent-succeeded-awaiting-review", { slotHeld: false });
   const accepted = transitionAssignment(succeeded, {
     state: "lead-engineer-accepted",
     slotHeld: false,
@@ -2176,6 +2184,62 @@ test("workspace.status reports credential-safe Git identity and filename-only se
     assert.equal(JSON.stringify(result).includes("secret-value"), false);
     assert.equal(JSON.stringify(result).includes("user:secret"), false);
     assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: workspace, encoding: "utf8" }).trim(), expectedHead);
+  } finally {
+    if (child) await stopAgent(child);
+    await harness.close();
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+
+test("mailbox blocks malformed and duplicate ranking labels without stalling independent assignments", async () => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "mqaphi-invalid-ranking-labels-"));
+  const malformed = makeIssue(840, taskBody("malformed-ranking-task", "assignment.execute", {
+    assignmentId: "malformed-ranking-assignment",
+    objective: "Must remain blocked because its ranking label is malformed.",
+    guidelines: ["Do not execute this assignment."],
+    steps: [{ id: "must-not-run", instruction: "This step must not execute.", operation: "workspace.list", args: { directory: "." } }]
+  }));
+  malformed.labels.push({ name: "critical-path:101" });
+
+  const duplicate = makeIssue(841, taskBody("duplicate-ranking-task", "assignment.execute", {
+    assignmentId: "duplicate-ranking-assignment",
+    objective: "Must remain blocked because ranking labels conflict.",
+    guidelines: ["Do not execute this assignment."],
+    steps: [{ id: "must-not-run", instruction: "This step must not execute.", operation: "workspace.list", args: { directory: "." } }]
+  }));
+  duplicate.labels.push({ name: "risk:10" }, { name: "risk:90" });
+
+  const independent = makeIssue(842, taskBody("independent-ranking-task", "assignment.execute", {
+    assignmentId: "independent-ranking-assignment",
+    objective: "Prove invalid ranking metadata blocks only its own assignment.",
+    guidelines: ["Read-only workspace listing only."],
+    steps: [{ id: "inspect", instruction: "List the workspace root.", operation: "workspace.list", args: { directory: "." } }]
+  }));
+  const harness = new AgentHarness([malformed, duplicate, independent]);
+  let child: ChildProcess | undefined;
+  try {
+    await harness.start();
+    child = harness.spawnAgent(workspace, undefined, 3, 3);
+    await waitFor(
+      () => commentBodies(harness, 842).some(body => body.includes("<!-- bridge-result:independent-ranking-task -->")),
+      "independent assignment completes while malformed ranking assignments remain blocked",
+      12_000,
+      () => harness.diagnostics(child!)
+    );
+    const latestState = (number: number): Record<string, unknown> | undefined => {
+      const marker = "<!-- bridge-assignment-state:v1 -->";
+      const body = commentBodies(harness, number).filter(item => item.includes(marker)).at(-1);
+      if (!body) return undefined;
+      try { return JSON.parse(body.slice(body.indexOf(marker) + marker.length).trim()); }
+      catch { return undefined; }
+    };
+    for (const issue of [malformed, duplicate]) {
+      assert.equal(latestState(issue.number)?.state, "queued");
+      assert.equal(commentBodies(harness, issue.number).some(body => body.includes("<!-- bridge-result:")), false);
+      assert.ok(issue.labels.some(label => label.name === "bridge-blocked"));
+    }
+    assert.ok(commentBodies(harness, 842).some(body => body.includes("<!-- bridge-result:independent-ranking-task -->")));
   } finally {
     if (child) await stopAgent(child);
     await harness.close();

@@ -1,6 +1,55 @@
 export type AssignmentState = "queued" | "blocked" | "running" | "paused-at-checkpoint" | "agent-succeeded-awaiting-review" | "lead-engineer-accepted" | "failed-awaiting-resolution" | "reopened-ready-to-resume" | "invalidated-dependency-review";
-export interface AssignmentRecord { id: string; dependsOn: string[]; state: AssignmentState; }
+export type AssignmentPriority = "critical" | "high" | "normal" | "low";
+export interface AssignmentRecord {
+  id: string;
+  dependsOn: string[];
+  state: AssignmentState;
+  priority?: AssignmentPriority;
+  criticalPathScore?: number;
+  riskScore?: number;
+  createdAt?: string;
+  lastDispatchedAt?: string;
+}
 export interface AssignmentDecision { id: string; eligible: boolean; reason: string; blockedBy: string[]; }
+export interface AssignmentRankingMetadata {
+  priority?: AssignmentPriority;
+  criticalPathScore?: number;
+  riskScore?: number;
+}
+
+/** Parse operational ranking labels strictly; ambiguous metadata must never silently affect dispatch order. */
+export function parseAssignmentRankingLabels(labels: readonly string[]): AssignmentRankingMetadata {
+  const normalized = labels.map(label => label.trim().toLowerCase());
+  const readSingle = (prefix: string): string | undefined => {
+    const matches = normalized.filter(label => label.startsWith(prefix + ":"));
+    if (matches.length > 1) throw new Error(`Duplicate ${prefix} ranking labels are ambiguous.`);
+    return matches[0];
+  };
+  const priorityLabel = readSingle("priority");
+  const criticalPathLabel = readSingle("critical-path");
+  const riskLabel = readSingle("risk");
+  const result: AssignmentRankingMetadata = {};
+  if (priorityLabel !== undefined) {
+    const match = priorityLabel.match(/^priority:(critical|high|normal|low)$/);
+    if (!match) throw new Error("Malformed priority ranking label; expected priority:critical|high|normal|low.");
+    result.priority = match[1] as AssignmentPriority;
+  }
+  const parseScore = (label: string | undefined, prefix: "critical-path" | "risk"): number | undefined => {
+    if (label === undefined) return undefined;
+    const match = label.match(new RegExp("^" + prefix + ":(\\d{1,3})$"));
+    if (!match) throw new Error(`Malformed ${prefix} ranking label; expected an integer from 0 to 100.`);
+    const score = Number(match[1]);
+    if (!Number.isSafeInteger(score) || score < 0 || score > 100) {
+      throw new Error(`Invalid ${prefix} ranking score; expected an integer from 0 to 100.`);
+    }
+    return score;
+  };
+  const criticalPathScore = parseScore(criticalPathLabel, "critical-path");
+  const riskScore = parseScore(riskLabel, "risk");
+  if (criticalPathScore !== undefined) result.criticalPathScore = criticalPathScore;
+  if (riskScore !== undefined) result.riskScore = riskScore;
+  return result;
+}
 // A dependency is a governance gate, not merely an execution-completion gate.
 // Work is eligible only after every prerequisite has been explicitly accepted by the Lead Engineer.
 const SUCCESS = new Set<AssignmentState>(["lead-engineer-accepted"]);
@@ -10,6 +59,13 @@ export function validateDependencyGraph(records: readonly AssignmentRecord[], op
   for (const record of records) {
     if (!/^[A-Za-z0-9._-]{1,80}$/.test(record.id)) throw new Error(`Invalid assignment ID: ${record.id}`);
     if (byId.has(record.id)) throw new Error(`Duplicate assignment ID: ${record.id}`);
+    if (record.priority !== undefined && !["critical", "high", "normal", "low"].includes(record.priority)) throw new Error(`Assignment ${record.id} has invalid priority metadata.`);
+    for (const [name, score] of [["criticalPathScore", record.criticalPathScore], ["riskScore", record.riskScore]] as const) {
+      if (score !== undefined && (!Number.isSafeInteger(score) || score < 0 || score > 100)) throw new Error(`Assignment ${record.id} has invalid ${name}; expected an integer from 0 to 100.`);
+    }
+    for (const [name, timestamp] of [["createdAt", record.createdAt], ["lastDispatchedAt", record.lastDispatchedAt]] as const) {
+      if (timestamp !== undefined && (typeof timestamp !== "string" || !Number.isFinite(Date.parse(timestamp)))) throw new Error(`Assignment ${record.id} has invalid ${name} timestamp.`);
+    }
     byId.set(record.id, record);
   }
   for (const record of records) {
@@ -54,12 +110,18 @@ export function selectEligibleAssignments(records: readonly AssignmentRecord[], 
   // A missing prerequisite is a local governance block, not a reason to stop
   // polling or scheduling unrelated assignments.
   validateDependencyGraph(records, { allowMissingDependencies: true });
-  const selected: AssignmentRecord[] = [];
-  for (const record of records) {
-    if (selected.length >= availableSlots) break;
-    if (evaluateAssignment(record, records).eligible) selected.push(record);
-  }
-  return selected;
+  const eligible = records.filter(record => evaluateAssignment(record, records).eligible);
+  const priorityRank: Record<AssignmentPriority, number> = { critical: 3, high: 2, normal: 1, low: 0 };
+  const timestamp = (value: string | undefined): number => value === undefined ? 0 : Date.parse(value);
+  eligible.sort((left, right) =>
+    (right.criticalPathScore ?? 0) - (left.criticalPathScore ?? 0) ||
+    (right.riskScore ?? 0) - (left.riskScore ?? 0) ||
+    priorityRank[right.priority ?? "normal"] - priorityRank[left.priority ?? "normal"] ||
+    timestamp(left.lastDispatchedAt) - timestamp(right.lastDispatchedAt) ||
+    timestamp(left.createdAt) - timestamp(right.createdAt) ||
+    (left.id < right.id ? -1 : left.id > right.id ? 1 : 0)
+  );
+  return eligible.slice(0, availableSlots);
 }
 export function invalidateDependents(records: readonly AssignmentRecord[], rejectedId: string): AssignmentRecord[] {
   validateDependencyGraph(records, { allowMissingDependencies: true });

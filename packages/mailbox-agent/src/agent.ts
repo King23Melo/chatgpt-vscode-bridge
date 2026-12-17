@@ -1366,7 +1366,8 @@ async function processIssue(issue: any): Promise<void> {
           durable = latest;
           throw new Error(`Assignment is no longer eligible to start (current state: ${latest.state}).`);
         }
-        durable = transitionAssignment(latest, { state: "running", slotHeld: true, startedAt: latest.startedAt ?? new Date().toISOString() });
+        const dispatchedAt = new Date().toISOString();
+        durable = transitionAssignment(latest, { state: "running", slotHeld: true, startedAt: latest.startedAt ?? dispatchedAt, lastDispatchedAt: dispatchedAt });
         await persistAssignmentState(issue, durable);
       });
     }
@@ -1575,6 +1576,13 @@ async function poll() {
       const parsed = parseTask(issue.body);
       if (parsed.operation !== "assignment.execute") continue;
       let state = await ensureAssignmentState(issue, parsed);
+      // Test-only scheduling barrier: exercise the stale-snapshot window between
+      // reading a running record and deciding whether it is an orphan.
+      const testPollDelay = Number(parsed.args.testPollDelayAfterStateReadMs);
+      if (state.state === "running" && process.env.BRIDGE_TEST_MODE === "1" &&
+          Number.isSafeInteger(testPollDelay) && testPollDelay > 0) {
+        await new Promise(resolve => setTimeout(resolve, Math.min(testPollDelay, 1000)));
+      }
       // Revalidate the assigned root before scheduling, including after a process
       // restart. A stale or unavailable workspace must become a held failure,
       // never an eligible task that can be resumed in another folder.
@@ -1590,11 +1598,26 @@ async function poll() {
           }
         }
       }
-      // A process restart cannot safely replay uncertain side effects. Convert
-      // interrupted work to a held failure only after workspace identity passes.
-      if (state.state === "running" && !activeTasks.has(issue.number)) {
-        state = recoverInterruptedAssignment(state);
-        await persistAssignmentState(issue, state);
+      // A poll can hold a stale "running" snapshot while a worker commits its
+      // terminal state. Reconcile under the same mutation lock as checkpoints and
+      // terminal writes, and re-check both the in-memory worker and durable record
+      // before treating the assignment as an interrupted orphan.
+      if (state.state === "running") {
+        await withMutationLock(async () => {
+          if (activeTasks.has(issue.number)) return;
+          const cached = stateCache.get(state.assignmentId);
+          const latest = cached && cached.revision > state.revision
+            ? cached
+            : await readAssignmentState(issue.number, parsed);
+          if (!latest) throw new Error(`Durable state disappeared while reconciling running assignment #${issue.number}.`);
+          if (process.env.BRIDGE_TEST_MODE === "1" && testPollDelay > 0 && latest.state !== "running") {
+            process.stdout.write(JSON.stringify({ type: "test_stale_running_snapshot_reconciled", issueNumber: issue.number, state: latest.state }) + "\n");
+          }
+          state = latest;
+          if (state.state !== "running" || activeTasks.has(issue.number)) return;
+          state = recoverInterruptedAssignment(state);
+          await persistAssignmentState(issue, state);
+        });
       }
       durableRecords.push(state);
     } catch (error) { console.error(`Could not reconstruct assignment #${issue.number}: ${error instanceof Error ? error.message : "invalid"}`); }
@@ -1624,21 +1647,45 @@ async function poll() {
     }))
   };
   // Durable comments are authoritative. Reconcile convenience labels on every poll,
-  // including after restart or a partially successful GitHub state write.
+  // including after restart or a partially successful GitHub state write. A queued
+  // assignment can still be governance-blocked by dependencies or invalid ranking
+  // metadata; preserve bridge-blocked until that condition is actually cleared.
+  const { evaluateAssignment, parseAssignmentRankingLabels, selectEligibleAssignments } = await import("./assignment-scheduler.js");
+  const schedulingRecords = currentRecords.map(record => {
+    const issue = assignmentIssues.find(item => item.number === record.issueNumber);
+    const labels = (issue?.labels ?? []).map((label: any) => String(typeof label === "string" ? label : label.name ?? ""));
+    let ranking: ReturnType<typeof parseAssignmentRankingLabels> = {};
+    let invalidRanking = false;
+    try { ranking = parseAssignmentRankingLabels(labels); }
+    catch { invalidRanking = true; }
+    return {
+      id: record.assignmentId,
+      dependsOn: record.dependsOn,
+      state: invalidRanking ? "blocked" as const :
+        record.state === "cancelled" ? "invalidated-dependency-review" as const : record.state as any,
+      ...ranking
+    };
+  });
+  const schedulingById = new Map(schedulingRecords.map(record => [record.id, record]));
   for (const record of currentRecords) {
     const issue = assignmentIssues.find(item => item.number === record.issueNumber);
     if (!issue) continue;
+    const schedulingRecord = schedulingById.get(record.assignmentId);
+    const governanceBlocked = record.state === "queued" && (
+      schedulingRecord?.state === "blocked" ||
+      (schedulingRecord !== undefined && !evaluateAssignment(schedulingRecord, schedulingRecords).eligible)
+    );
     const expectedLabel = record.state === "running" ? "bridge-running" :
       record.state === "failed-awaiting-resolution" ? "bridge-failed" :
       record.state === "agent-succeeded-awaiting-review" ? "bridge-review" :
       record.state === "lead-engineer-accepted" || record.state === "cancelled" ? "bridge-complete" :
       record.state === "invalidated-dependency-review" ? "bridge-invalidated" :
-      record.state === "blocked" ? "bridge-blocked" : undefined;
+      record.state === "blocked" || governanceBlocked ? "bridge-blocked" : undefined;
     const lifecycleLabels = ["bridge-complete","bridge-failed","bridge-running","bridge-review","bridge-blocked","bridge-invalidated","bridge-rejected"];
     const actual = (issue.labels ?? []).map((label: any) => typeof label === "string" ? label : label.name);
     if ((expectedLabel ? !actual.includes(expectedLabel) : lifecycleLabels.some(name => actual.includes(name))) ||
         actual.some((name: string) => lifecycleLabels.includes(name) && name !== expectedLabel)) {
-      try { await updateLabels(issue, record.state === "running" ? "running" : record.state === "failed-awaiting-resolution" ? "failed" : record.state === "agent-succeeded-awaiting-review" ? "review" : record.state === "lead-engineer-accepted" || record.state === "cancelled" ? "complete" : record.state === "invalidated-dependency-review" ? "invalidated" : record.state === "blocked" ? "blocked" : "queued"); }
+      try { await updateLabels(issue, record.state === "running" ? "running" : record.state === "failed-awaiting-resolution" ? "failed" : record.state === "agent-succeeded-awaiting-review" ? "review" : record.state === "lead-engineer-accepted" || record.state === "cancelled" ? "complete" : record.state === "invalidated-dependency-review" ? "invalidated" : record.state === "blocked" || governanceBlocked ? "blocked" : "queued"); }
       catch (error) { console.error(`Lifecycle label reconciliation failed for ${record.assignmentId}: ${error instanceof Error ? error.message : "unknown"}`); }
     }
   }
@@ -1663,8 +1710,28 @@ async function poll() {
   const occupied = countOccupiedSlots(currentRecords);
   const available = Math.max(0, maxConcurrentAssignments - occupied);
   const eligible = new Set<string>();
-  const graph = currentRecords.map(r => ({ id: r.assignmentId, dependsOn: r.dependsOn, state: r.state === "cancelled" ? "invalidated-dependency-review" as const : r.state as any }));
-  const { selectEligibleAssignments } = await import("./assignment-scheduler.js");
+  const invalidRankingIds = new Set<string>();
+  const issueByNumber = new Map(issues.map((issue: any) => [issue.number, issue]));
+  // Scheduler helpers are initialized above for label reconciliation and reused here.
+  const graph = currentRecords.map(r => {
+    const issue = issueByNumber.get(r.issueNumber) as any;
+    const labels = (issue?.labels ?? []).map((label: any) => String(typeof label === "string" ? label : label.name ?? ""));
+    let ranking: ReturnType<typeof parseAssignmentRankingLabels> = {};
+    try {
+      ranking = parseAssignmentRankingLabels(labels);
+    } catch (error) {
+      invalidRankingIds.add(r.assignmentId);
+      console.error(`Assignment ${r.assignmentId} is blocked by invalid ranking labels: ${error instanceof Error ? error.message : "invalid ranking metadata"}`);
+    }
+    return {
+      id: r.assignmentId, dependsOn: r.dependsOn,
+      state: invalidRankingIds.has(r.assignmentId) ? "blocked" as const :
+        r.state === "cancelled" ? "invalidated-dependency-review" as const : r.state as any,
+      ...ranking,
+      createdAt: typeof issue?.created_at === "string" ? issue.created_at : r.updatedAt,
+      ...(r.lastDispatchedAt ? { lastDispatchedAt: r.lastDispatchedAt } : {})
+    };
+  });
   for (const selected of selectEligibleAssignments(graph, Math.min(3, available))) eligible.add(selected.id);
   for (const issue of issues) {
     if (stopping) break;
@@ -1675,7 +1742,7 @@ async function poll() {
     if (isAssignment && !eligible.has(String(parseTask(issue.body).args.assignmentId))) {
       const assignmentId = String(parseTask(issue.body).args.assignmentId);
       const record = currentRecords.find(item => item.assignmentId === assignmentId);
-      if (record?.state === "queued" && record.dependsOn.length > 0 &&
+      if (record?.state === "queued" && (record.dependsOn.length > 0 || invalidRankingIds.has(assignmentId)) &&
           !issue.labels?.some((label: any) => (typeof label === "string" ? label : label.name) === "bridge-blocked")) {
         await updateLabels(issue, "blocked");
       }
